@@ -27,6 +27,22 @@ use crate::utils::{ToResponseError, TOKIO_RUNTIME};
 
 static RE: Lazy<Mutex<HashMap<String, Regex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
+fn end_of_file_position(text: &str) -> Position {
+    let line_count = text.lines().count();
+    if text.ends_with('\n') {
+        Position::new(line_count as u32, 0)
+    } else {
+        Position::new(
+            line_count.saturating_sub(1) as u32,
+            text.lines()
+                .last()
+                .unwrap_or("")
+                .encode_utf16()
+                .count() as u32,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CompletionRequest {
     id: RequestId,
@@ -437,27 +453,17 @@ async fn do_chat_code_action_resolve(
     )))?;
     let file_text = rx.await?;
 
-    let (messages_text, text_edit_line, text_edit_char) = if action.trigger == "" {
-        (
-            file_text.as_str(),
-            file_text.lines().count(),
-            file_text.lines().last().unwrap_or("").chars().count(),
-        )
+    let messages_text = if action.trigger == "" {
+        file_text.as_str()
     } else {
         let mut split = file_text.splitn(2, &action.trigger);
-        let text_edit_line = split
+        split
             .next()
-            .context("trigger not found when resolving chat code action")?
-            .lines()
-            .count();
+            .context("trigger not found when resolving chat code action")?;
         let messages_text = split
             .next()
             .context("trigger not found when resolving chat code action")?;
-        (
-            messages_text,
-            text_edit_line + messages_text.lines().count(),
-            messages_text.lines().last().unwrap_or("").chars().count(),
-        )
+        messages_text
     };
 
     // Parse into messages
@@ -534,13 +540,8 @@ async fn do_chat_code_action_resolve(
     let mut response = transformer_backend.do_completion(&prompt, params).await?;
     response.insert_text = format!("\n\n<|assistant|>\n{}\n\n<|user|>\n", response.insert_text);
 
-    let edit = TextEdit::new(
-        Range::new(
-            Position::new(text_edit_line as u32, text_edit_char as u32),
-            Position::new(text_edit_line as u32, text_edit_char as u32),
-        ),
-        response.insert_text.clone(),
-    );
+    let end_of_file = end_of_file_position(&file_text);
+    let edit = TextEdit::new(Range::new(end_of_file, end_of_file), response.insert_text.clone());
     let changes = HashMap::from([(data.text_document.uri, vec![edit])]);
 
     Ok(CodeAction {
@@ -883,6 +884,16 @@ mod tests {
     };
     use serde_json::json;
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn test_end_of_file_position() {
+        assert_eq!(Position::new(0, 0), end_of_file_position(""));
+        assert_eq!(Position::new(0, 3), end_of_file_position("foo"));
+        assert_eq!(Position::new(0, 2), end_of_file_position("😀"));
+        assert_eq!(Position::new(1, 0), end_of_file_position("foo\n"));
+        assert_eq!(Position::new(1, 3), end_of_file_position("foo\nbar"));
+        assert_eq!(Position::new(2, 0), end_of_file_position("foo\nbar\n"));
+    }
 
     #[tokio::test]
     async fn test_do_completion() -> anyhow::Result<()> {
